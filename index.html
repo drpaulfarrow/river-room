@@ -148,7 +148,11 @@ dialog td:first-child,dialog th:first-child{text-align:left}
 .row{display:flex;gap:8px;margin-top:10px}.row .btn{flex:1;font-size:16px;padding:12px 6px}
 .x{color:#ff8c90;padding:2px 6px}
 #admitBar{position:fixed;left:50%;top:calc(55px + env(safe-area-inset-top));transform:translateX(-50%);width:min(355px,calc(100% - 24px));background:var(--panel);border:1px solid var(--gold);border-radius:14px;padding:12px 14px;z-index:10;box-shadow:0 10px 30px #000a}
-#admitBar strong,#admitBar small{display:block;overflow-wrap:anywhere}#admitBar small{color:var(--dim);padding-top:4px}
+#admitBar strong,#admitBar small{display:block;overflow-wrap:anywhere}
+#admitBar .request-kicker{display:block;font:700 11px/1.15 var(--body);letter-spacing:.14em;text-transform:uppercase;color:var(--gold);margin-bottom:6px}
+#menuJoinSlot:has(#admitBar:not([hidden])){position:sticky;top:0;z-index:2;margin-bottom:14px;background:var(--panel)}
+#menuJoinSlot #admitBar{position:static;width:auto;transform:none;padding:10px 12px;box-shadow:none}
+.tag.next-hand{color:var(--gold);border-color:#8c6b27}#admitBar small{color:var(--dim);padding-top:4px}
 #admitBar button{min-height:44px}.ib:disabled{opacity:.55;cursor:default}
 #net{white-space:nowrap;max-width:calc(100% - 24px);text-overflow:ellipsis;overflow:hidden}
 #toast{position:fixed;left:50%;top:calc(58px + env(safe-area-inset-top));transform:translateX(-50%);background:#000d;border:1px solid var(--line);border-radius:999px;padding:8px 14px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:9;max-width:90%;text-align:center}
@@ -200,7 +204,7 @@ dialog td:first-child,dialog th:first-child{text-align:left}
 
 <dialog id="menu"></dialog>
 <dialog id="summary"></dialog>
-<aside id="admitBar" aria-label="Join request" hidden><div><strong id="admitTxt" role="status"></strong><small>Ask your friend for their code before admitting.</small></div><div class="row"><button class="btn b-green" id="admitYes">Admit</button><button class="btn b-red" id="admitNo">Decline</button></div></aside>
+<div id="admitHome"><aside id="admitBar" aria-label="Join request" hidden><div><span class="request-kicker">Join request</span><strong id="admitTxt" role="status"></strong><small>Check that this matches the code on your friend's screen.</small></div><div class="row"><button class="btn b-green" id="admitYes">Admit</button><button class="btn b-red" id="admitNo">Decline</button></div></aside></div>
 <div id="toast" role="status"></div>
 
 
@@ -455,42 +459,98 @@ const flags=(o,...keys)=>keys.every(k=>typeof o[k]==='boolean');
 const close=c=>{try{c?.close()}catch(e){}};
 const tell=(c,d)=>{try{if(c?.open)c.send(d)}catch(e){}};
 let joined=false, leaving=false, reconnectKey=null, joinLabel='', retry=0;
+let signalTimer,startupRetries=0,startingPeer=false,hostRegistered=false,hostIssue='',guestAttempts=0,guestPaused=false,waitingStatus='';
+const RTC_WAIT=16000, SIGNAL_WAIT=10000;
+function inviteReady(){return !localPreview&&(!isHost||!!peer?.open)&&!leaving&&V?.phase!=='closed'}
+function hostStatus(s,issue=''){
+  hostIssue=issue;net(s);$('#invBtn').disabled=!inviteReady();
+  if($('#menu').open)renderMenu();
+}
+function retryGuest(){
+  if(leaving||joined||!guestPaused)return;
+  guestPaused=false;startupRetries=0;guestAttempts=0;retry=0;
+  if(peer?.open){resetWaiting('connecting');connectHost()}
+  else{const old=peer;peer=null;myPeerId=null;try{old?.destroy()}catch(e){};startGuest()}
+}
+function startGuest(){resetWaiting('joiningNet');openPeer()}
+function lostStartup(p){
+  if(p&&peer!==p||leaving)return;
+  clearTimeout(signalTimer);peer=null;myPeerId=null;
+  try{p?.destroy()}catch(e){}
+  if(++startupRetries<=1){
+    if(isHost)hostStatus('hostStarting','Connecting your table to the join service.');else resetWaiting('joiningNet');
+    setTimeout(()=>{if(!leaving&&!peer)(isHost?openPeer(PREFIX+code):startGuest())},2500);
+  }else if(isHost)hostStatus('hostUnavailable','Friends cannot join yet. Reconnect in this menu without closing the table.');
+  else{guestPaused=true;resetWaiting('joinUnavailable')}
+}
 const localPreview=location.protocol==='file:';
-function net(s){const el=$('#net');const m={ok:'',re:'Reconnecting',nohost:'Waiting for host',offline:'Offline practice',full:'Table is full',pending:'Waiting for host approval',declined:'The host declined this request',kicked:'You were removed from the table',closed:'This table has closed',capacity:'This table reached its play-chip tab limit',occupied:'Your seat is open in another tab',bad:'Room link unavailable'}[s];el.hidden=!m;el.textContent=m||''}
+function net(s){const el=$('#net');const m={ok:'',re:'Reconnecting',joiningNet:'Connecting to join service',connecting:'Connecting to host',nohost:'Waiting for host',joinUnavailable:'Join service unavailable',hostUnavailable:'Table not online',hostStarting:'Getting table online',noConnection:'Could not connect to host',noReply:'No reply from host',unsupported:'Browser cannot join',offline:'Offline practice',full:'Table is full',requesting:'Sending join request',pending:'Waiting for host approval',seating:'Opening your seat',expired:'Join request expired',declined:'The host declined this request',kicked:'You were removed from the table',closed:'This table has closed',capacity:'This table reached its play-chip tab limit',occupied:'Your seat is open in another tab',bad:'Room link unavailable'}[s];el.hidden=!m;el.textContent=m||''}
 async function openPeer(id){
-  if(localPreview){net('offline');return}
+  if(localPreview){hostStatus('offline','This preview does not support invites.');return}
+  if(leaving||startingPeer||peer)return;
+  startingPeer=true;
   if(!window.Peer){
     const ok=await new Promise(resolve=>{const script=document.createElement('script');
+      const done=ok=>{clearTimeout(timer);script.onload=script.onerror=null;if(!ok)script.remove();resolve(ok)};
+      const timer=setTimeout(()=>done(false),SIGNAL_WAIT);
       script.src='https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js';script.crossOrigin='anonymous';
       script.integrity='sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';
-      script.onload=()=>resolve(true);script.onerror=()=>resolve(false);document.head.append(script)});
-    if(!ok||!window.Peer){net(isHost?'offline':'bad');return}
+      script.onload=()=>done(true);script.onerror=()=>done(false);document.head.append(script)});
+    if(!ok||!window.Peer){startingPeer=false;lostStartup(null);return}
   }
-  if(leaving)return;
-  const p=id?new Peer(id):new Peer();peer=p;
-  p.on('open',pid=>{if(peer!==p)return;myPeerId=pid;if(isHost){E.P(G,me.pid).peerId=pid;net('ok');sync()}else connectHost()});
+  startingPeer=false;if(leaving)return;
+  let p;try{p=id?new Peer(id):new Peer();peer=p}catch(e){lostStartup(null);return}
+  let registered=false,permanent=false;
+  const startupTimeout=()=>{if(peer===p&&!p.open)lostStartup(p)};
+  signalTimer=setTimeout(startupTimeout,SIGNAL_WAIT);
+  p.on('open',pid=>{
+    if(peer!==p)return;clearTimeout(signalTimer);registered=true;startupRetries=0;myPeerId=pid;
+    if(isHost){hostRegistered=true;E.P(G,me.pid).peerId=pid;hostStatus('ok');sync()}
+    else if(!hostConn&&!guestPaused){resetWaiting('connecting');connectHost()}
+  });
   p.on('connection',c=>{if(peer===p&&isHost)accept(c);else close(c)});
   p.on('call',c=>{if(peer===p)receiveCall(c);else close(c)});
-  p.on('disconnected',()=>{if(peer!==p)return;net('re');setTimeout(()=>{try{if(peer===p&&!p.destroyed&&p.disconnected)p.reconnect()}catch(e){}},2000)});
+  p.on('disconnected',()=>{
+    if(peer!==p||leaving||permanent)return;
+    if(!registered){lostStartup(p);return}
+    if(isHost)hostStatus('re','Reconnecting to the join service. Existing seats stay at the table.');
+    else if(!hostConn?.open&&!guestPaused)resetWaiting('joiningNet');
+    setTimeout(()=>{try{if(peer===p&&!leaving&&!p.destroyed&&p.disconnected)p.reconnect()}catch(e){}},3500);
+  });
   p.on('error',e=>{
-    if(peer!==p)return;
-    if(e.type==='unavailable-id'&&isHost){net('bad');p.destroy();return}
-    if(e.type==='peer-unavailable'&&!isHost&&!joined&&hostConn&&!hostConn.open){const c=hostConn;hostConn=null;close(c);net('nohost');retry=Date.now()+2500}
-    else if(e.type==='network'||e.type==='server-error'||e.type==='socket-error'||e.type==='socket-closed')net(isHost&&!myPeerId?'offline':'re');
+    if(peer!==p||leaving)return;
+    if(e.type==='unavailable-id'&&isHost){
+      clearTimeout(signalTimer);permanent=true;
+      // If already hosting a hand, leave existing peer channels alone.
+      if(!registered){peer=null;p.destroy()}
+      hostStatus('bad','This room is already open in another tab or device. Keep only the original host tab open.');return;
+    }
+    if(e.type==='browser-incompatible'){
+      clearTimeout(signalTimer);permanent=true;
+      if(isHost)hostStatus('hostUnavailable','This browser cannot host an online table.');else{guestPaused=true;resetWaiting('unsupported')}
+      return;
+    }
+    if(e.type==='peer-unavailable'&&!isHost&&!joined&&hostConn&&!hostConn.open)missHost(hostConn,'nohost');
   });
 }
 function showPending(){
   const requests=[...channels.values()].filter(r=>r.status==='pending');
   const r=requests[0],bar=$('#admitBar');bar.hidden=!r;
-  $('#admitTxt').textContent=r?r.name+' · '+r.label+(requests.length>1?' (+'+(requests.length-1)+')':''):'';
+  placePending();
+  const label=r?r.name+' · '+r.label+(requests.length>1?' (+'+(requests.length-1)+' more)':''):'';
+  if($('#admitTxt').textContent!==label)$('#admitTxt').textContent=label;
   $('#admitYes').setAttribute('aria-label',r?'Admit '+r.name:'Admit');
   $('#admitNo').setAttribute('aria-label',r?'Decline '+r.name:'Decline');
+}
+function placePending(){
+  const bar=$('#admitBar'),slot=$('#menu').open?$('#menuJoinSlot'):null,dest=slot||$('#admitHome');
+  if(bar.parentElement!==dest)dest.append(bar);
 }
 function decide(ok){const r=[...channels.values()].find(r=>r.status==='pending');if(!r)return;
   if(ok)admit(r);else finish(r,'declined');
 }
 function finish(r,status){
-  if(status&&r.c.open)tell(r.c,{t:status});
+  if(status&&r.c.open)tell(r.c,{t:status==='expired'?'declined':status,...(status==='expired'?{reason:'expired'}:{})});
   drop(r);
   if(status)setTimeout(()=>close(r.c),450);else close(r.c);
 }
@@ -506,7 +566,7 @@ function admit(r,existing){
 }
 function accept(c){
   if(!peerId(c.peer)||channels.size>=20||channels.has(c.peer)){close(c);return}
-  const r={c,status:'opening',expires:Date.now()+10000};channels.set(c.peer,r);
+  const r={c,status:'opening',expires:Date.now()+RTC_WAIT+2500};channels.set(c.peer,r);
   c.on('data',d=>{
     if(channels.get(c.peer)!==r||!d||typeof d!=='object')return;
     if(r.status==='opening'&&d.t==='hello'&&text(d.name,14)){
@@ -564,38 +624,55 @@ function validView(v){
   }
   return ids.has(v.you)&&ids.has(v.host)&&v.players.find(p=>p.pid===v.host)?.peerId===PREFIX+code&&v.players.find(p=>p.pid===v.you)?.peerId===myPeerId&&(v.turn===null||ids.has(v.turn))&&(v.dealer===null||peerId(v.dealer));
 }
+function missHost(c,status){
+  if(hostConn!==c||leaving)return;
+  hostConn=null;const wasJoined=joined;joined=false;close(c);clearMedia();
+  if(wasJoined)guestAttempts=0;
+  retry=Date.now()+3500;
+  if(status==='noReply'||guestAttempts>=2){guestPaused=true;resetWaiting(status==='noReply'?status:'noConnection')}
+  else resetWaiting(status);
+}
 function connectHost(){
-  if(isHost||leaving||!peer||!myPeerId||peer.destroyed||peer.disconnected||hostConn||Date.now()<retry)return;
-  const c=peer.connect(PREFIX+code,{reliable:true});if(!c)return;hostConn=c;let seatConfirmed=false;
-  const disconnected=()=>{if(hostConn!==c)return;hostConn=null;joined=false;clearMedia();if(!leaving){resetWaiting('nohost');retry=Date.now()+2500}};
-  c.on('open',()=>{if(hostConn!==c)return;resetWaiting('pending');tell(c,{t:'hello',name:me.name,key:reconnectKey})});
+  if(isHost||leaving||guestPaused||!peer?.open||!myPeerId||hostConn||Date.now()<retry)return;
+  guestAttempts++;
+  let c;try{c=peer.connect(PREFIX+code,{reliable:true})}catch(e){}
+  if(!c){missHost(null,'nohost');return}
+  hostConn=c;let seatConfirmed=false,waitingForReply=true;
+  resetWaiting('connecting');
+  c.on('open',()=>{
+    if(hostConn!==c)return;
+    resetWaiting('requesting');tell(c,{t:'hello',name:me.name,key:reconnectKey});
+    setTimeout(()=>{if(waitingForReply)missHost(c,'noReply')},12000);
+  });
   c.on('data',d=>{
     if(hostConn!==c||!d||typeof d!=='object')return;
-    if(d.t==='pending'&&!joined&&typeof d.label==='string'&&/^[A-F0-9]{5}$/.test(d.label)){joinLabel=d.label;resetWaiting('pending');return}
+    if(d.t==='pending'&&!joined&&typeof d.label==='string'&&/^[A-F0-9]{5}$/.test(d.label)){waitingForReply=false;joinLabel=d.label;resetWaiting('pending');return}
     if(d.t==='admitted'&&!joined&&typeof d.pid==='string'&&/^p-[a-f0-9]{32}$/.test(d.pid)&&isToken(d.key)){
-      me.pid=d.pid;reconnectKey=d.key;seatConfirmed=true;
+      waitingForReply=false;me.pid=d.pid;reconnectKey=d.key;seatConfirmed=true;
+      setTimeout(()=>{if(!joined)missHost(c,'noReply')},12000);
       try{sessionStorage.setItem('rr2:key:'+code,d.key)}catch(e){}
       LS.set('rr-tabs:return:'+code,d.key);
-      return;
+      resetWaiting('seating');return;
     }
     if(d.t==='left'&&seatConfirmed&&bounded(d.buyin,0,Number.MAX_SAFE_INTEGER)&&bounded(d.stack,0,Number.MAX_SAFE_INTEGER)){showLeft(d.buyin,d.stack);return}
     if(d.t==='state'&&seatConfirmed&&validView(d.v)){
-      if(!joined)actKey='';joined=true;net('ok');V=d.v;$('#invBtn').disabled=false;$('#menuBtn').disabled=false;syncCalls();render(V);updateAV();return;
+      if(!joined)actKey='';joined=true;waitingStatus='';guestAttempts=0;net('ok');V=d.v;$('#invBtn').disabled=false;$('#menuBtn').disabled=false;syncCalls();render(V);updateAV();return;
     }
     if(['full','declined','kicked','closed','occupied','capacity'].includes(d.t)){
       leaving=true;joined=false;clearMedia();reconnectKey=null;
       if(['declined','kicked','closed'].includes(d.t)){try{sessionStorage.removeItem('rr2:key:'+code)}catch(e){}LS.set('rr-tabs:return:'+code,null)}
-      resetWaiting(d.t);hostConn=null;close(c);
+      resetWaiting(d.t==='declined'&&d.reason==='expired'?'expired':d.t);hostConn=null;close(c);
     }
   });
-  c.on('close',disconnected);c.on('error',()=>{disconnected();close(c)});
-  setTimeout(()=>{if(hostConn===c&&!c.open){disconnected();close(c)}},7000);
+  const disconnected=()=>missHost(c,waitingStatus==='pending'?'noReply':'nohost');
+  c.on('close',disconnected);c.on('error',disconnected);
+  setTimeout(()=>{if(hostConn===c&&!c.open)missHost(c,'nohost')},RTC_WAIT);
 }
 const heartbeat=setInterval(()=>{
-  if(leaving)return;
+  if(leaving||$('#table').hidden)return;
   if(isHost){
     const now=Date.now();for(const r of channels.values()){
-      if(r.status==='admitted'?now-r.seen>25000:now>r.expires)finish(r,r.status==='pending'?'declined':null);
+      if(r.status==='admitted'?now-r.seen>25000:now>r.expires)finish(r,r.status==='pending'?'expired':null);
     }
   }else if(hostConn?.open)tell(hostConn,{t:'ping'});else connectHost();
   syncCalls();
@@ -683,8 +760,9 @@ function render(v){
     s.el.classList.toggle('off',!p.conn&&!p.bot);
     s.el.classList.toggle('won',v.phase==='showdown'&&p.win>0);
     s.dbtn.hidden=v.dealer!==p.pid||v.phase==='lobby';
-    const tag=v.phase==='showdown'?(p.win>0?'+'+fmt(p.win):''):p.leaving?'Leaving':p.out?'Sitting out':p.last;
-    s.tag.hidden=!tag;s.tag.textContent=tag;s.tag.className='tag '+(tag==='All in'?'Allin':tag);
+    const nextHand=!idle&&v.phase!=='closed'&&p.conn&&!p.inHand&&!p.out&&!p.leaving&&p.stack>0;
+    const tag=v.phase==='showdown'?(p.win>0?'+'+fmt(p.win):''):p.leaving?'Leaving':p.out?'Sitting out':nextHand?'Next hand':p.last;
+    s.tag.hidden=!tag;s.tag.textContent=tag;s.tag.className='tag '+(tag==='All in'?'Allin':nextHand?'next-hand':tag);
     s.hole.className='hole'+(p.shown&&!mine?' shown':'');
     s.hole.innerHTML=mine?'':p.cards.map(c=>cardHTML(c)).join('');
     if(v.turn===p.pid&&v.left>0){if(turnKey!==tk){s.tbar.hidden=false;s.tbar.style.animation='none';void s.tbar.offsetWidth;s.tbar.style.animation='drain '+(v.left/1000)+'s linear forwards'}}else s.tbar.hidden=true;
@@ -730,6 +808,7 @@ function renderActions(v,mep){
   else if(idle&&host){const ok=v.players.filter(p=>p.stack>0&&(p.conn||p.bot)&&!p.out&&!p.leaving).length>=2;
     h=(v.players.length<8?'<button class="btn b-ghost" data-a="bot">Add bot</button>':'')+'<button class="btn b-green" data-a="deal"'+(ok?'':' disabled')+'>'+(v.phase==='lobby'?'Deal cards':'Deal now')+'</button>'}
   else if(idle)h='<p>'+(v.phase==='lobby'?'Waiting for the host to deal':'Next hand coming up')+'</p>';
+  else if(mep&&!mep.inHand&&!mep.bot)h='<p>You’re seated. You’ll be dealt in next hand.</p>';
   else{const tp=v.players.find(p=>p.pid===v.turn);h='<p>'+(v.runout?'All in. Running it out':tp?'Waiting for '+esc(tp.name):'')+'</p>'}
   A.innerHTML=h+closeNote;
 }
@@ -743,12 +822,15 @@ function menuFoot(v,host){
 function renderMenu(){
   const v=V,host=v.you===v.host,link=location.href;
   let rows=v.players.map(p=>{const net=p.stack-p.buyin;return'<tr><td>'+esc(p.name)+(p.pid===v.host?' (host)':'')+(p.leaving?' ·leaving':'')+'</td><td>'+fmt(p.buyin)+'</td><td>'+fmt(p.stack)+'</td><td class="'+(net>=0?'pos':'neg')+'">'+(net>0?'+':'')+fmt(net)+'</td>'+(host?'<td>'+(p.pid===v.host?'':'<button class="x" data-kick="'+esc(p.pid)+'" aria-label="Remove '+esc(p.name)+'">Remove</button>')+'</td>':'')+'</tr>'}).join('');
-  $('#menu').innerHTML='<h2>Table menu</h2>'+
-    '<h3>Invite link</h3><input id="linkBox" readonly value="'+esc(link)+'"><div class="row"><button class="btn b-gold" data-m="copy">Copy link</button></div>'+
+  const bar=$('#admitBar');if($('#menu').contains(bar))$('#admitHome').append(bar);
+  $('#menu').innerHTML='<div id="menuJoinSlot"></div><h2>Table menu</h2>'+
+    '<h3>Invite link</h3>'+(inviteReady()?'<input id="linkBox" readonly value="'+esc(link)+'"><div class="row"><button class="btn b-gold" data-m="copy">Copy link</button></div>'+(host?'<p class="tab-note">Keep this table visible while your friend connects.</p>':''):
+      '<p class="tab-note">'+esc(hostIssue||'Invites are unavailable right now.')+'</p>'+(isHost&&!localPreview&&!hostRegistered&&startupRetries>1&&!startingPeer?'<div class="row"><button class="btn b-gold" data-m="retryHost">Reconnect table</button></div>':''))+
     '<h3>Play-chip tab</h3><p class="tab-note">Stack excludes chips in the current pot. Play chips have no cash value.</p><table><tr><th>Player</th><th>Chips in</th><th>Stack</th><th>Net</th>'+(host?'<th></th>':'')+'</tr>'+rows+
     v.ledger.map(e=>'<tr><td>'+esc(e.name)+' · left</td><td>'+fmt(e.buyin)+'</td><td>'+fmt(e.stack)+'</td><td class="'+(e.stack-e.buyin>=0?'pos':'neg')+'">'+((e.stack-e.buyin)>0?'+':'')+fmt(e.stack-e.buyin)+'</td>'+(host?'<td></td>':'')+'</tr>').join('')+'</table>'+
     (host?'<h3>Table settings (from next hand)</h3><div class="grid2"><label>Small blind<input id="cSb" type="number" inputmode="numeric" min="1" value="'+v.cfg.sb+'"></label><label>Big blind<input id="cBb" type="number" inputmode="numeric" min="1" value="'+v.cfg.bb+'"></label><label>Buy-in stack<input id="cSt" type="number" inputmode="numeric" min="1" value="'+v.cfg.stack+'"></label><label>Turn timer<select id="cTi">'+[[0,'Off'],[15,'15 seconds'],[30,'30 seconds'],[60,'60 seconds']].map(o=>'<option value="'+o[0]+'"'+(o[0]===v.cfg.timer?' selected':'')+'>'+o[1]+'</option>').join('')+'</select></label><label>Deal next hand<select id="cAu"><option value="1"'+(v.auto?' selected':'')+'>Automatically</option><option value="0"'+(v.auto?'':' selected')+'>When I tap Deal</option></select></label></div><div class="row"><button class="btn b-green" data-m="save">Save settings</button></div>':'')+
     menuFoot(v,host);
+  placePending();
 }
 const netFmt=n=>(n>0?'+':'')+fmt(n);
 function summaryHTML(title,rows){
@@ -772,7 +854,7 @@ function showLeft(buyin,stack){
   if($('#menu').open)$('#menu').close();
 }
 function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove('on'),2200)}
-async function invite(){const url=location.href;
+async function invite(){if(!inviteReady())return;const url=location.href;
   try{if(navigator.share&&matchMedia('(pointer:coarse)').matches){await navigator.share({title:'River Room poker',text:'Join my poker table',url});return}}catch(e){if(e&&e.name==='AbortError')return}
   try{await navigator.clipboard.writeText(url);toast('Invite link copied')}catch(e){renderMenu();$('#menu').showModal();$('#linkBox').select()}}
 
@@ -791,7 +873,8 @@ $('#camBtn').onclick=()=>toggleMedia('video');
 $('#invBtn').onclick=invite;
 $('#admitYes').onclick=()=>decide(true);
 $('#admitNo').onclick=()=>decide(false);
-$('#menuBtn').onclick=()=>{menuConfirm=null;renderMenu();$('#menu').showModal()};
+$('#menuBtn').onclick=()=>{menuConfirm=null;renderMenu();$('#menu').showModal();placePending()};
+$('#menu').addEventListener('close',placePending);
 $('#menu').addEventListener('click',e=>{const t=e.target;if(t===$('#menu'))return $('#menu').close();
   if(t.dataset.kick){send({t:'kick',pid:t.dataset.kick});return}
   const m=t.dataset.m;if(!m)return;
@@ -800,22 +883,27 @@ $('#menu').addEventListener('click',e=>{const t=e.target;if(t===$('#menu'))retur
   if(m==='sit'){const mep2=V.players.find(p=>p.pid===V.you);menuConfirm=null;$('#menu').close();send({t:'sit',out:!(mep2&&mep2.out)});toast(mep2&&mep2.out?'Back in next hand':'Sitting out; your chips stay');return}
   if(m==='leaveYes'){menuConfirm=null;$('#menu').close();send({t:'leave'});toast('Leaving table');return}
   if(m==='closeYes'){menuConfirm=null;$('#menu').close();send({t:'close'});toast('Closing table');return}
-  else if(m==='copy'){navigator.clipboard.writeText(location.href).then(()=>toast('Invite link copied'),()=>$('#linkBox').select())}
+  else if(m==='retryHost'){startupRetries=0;hostStatus('hostStarting','Connecting your table to the join service.');openPeer(PREFIX+code)}
+  else if(m==='copy'&&inviteReady()){navigator.clipboard.writeText(location.href).then(()=>toast('Invite link copied'),()=>$('#linkBox').select())}
   else if(m==='save'){send({t:'cfg',cfg:{sb:+$('#cSb').value,bb:+$('#cBb').value,stack:+$('#cSt').value,timer:+$('#cTi').value,auto:$('#cAu').value==='1'}});toast('Settings saved');$('#menu').close()}
   else if(m==='leave')leaveRoom();});
 $('#summary').addEventListener('click',e=>{if(e.target.dataset&&e.target.dataset.s==='lobby')leaveRoom()});
 $('#summary').addEventListener('cancel',e=>e.preventDefault());
-addEventListener('resize',()=>{if(V)render(V)});
+addEventListener('resize',()=>{if(!isHost&&!joined&&waitingStatus)resetWaiting(waitingStatus);else if(V)render(V)});
 
 const waitingPlayer=()=>({pid:me.pid,name:me.name,stack:0,buyin:0,conn:true,cam:false,mic:false,bet:0,cards:[],last:'',win:0});
 function resetWaiting(status){
-  actKey='';
+  waitingStatus=status;actKey='';
   if(status!=='pending')joinLabel='';
   V={you:me.pid,host:null,cfg:{sb:10,bb:20,stack:2000,timer:30},phase:'lobby',board:[],pot:0,currentBet:0,minRaise:20,turn:null,dealer:null,seq:-1,msg:'',left:0,players:[waitingPlayer()]};
   render(V);net(status);updateAV();
   if($('#menu').open)$('#menu').close();
-  $('#msg').textContent=joinLabel?'Tell the host your code: '+joinLabel:status==='pending'?'Check with the host to get seated':status==='nohost'?'Keep this tab open while we connect':'';
+  const details={joiningNet:'Connecting to River Room. Keep this tab open.',connecting:'Looking for the host. Keep this tab open.',nohost:'Keep this tab open for another try.',noConnection:'Ask the host to keep their table open. If it still fails, try another network.',joinUnavailable:'River Room could not reach its join service. Check your internet and try again.',noReply:'The connection did not finish. Check that the host still has the table open, then try again.',unsupported:'This browser does not support online tables.',requesting:'Sending your request to the host.',seating:'The host approved you. Getting your seat ready.',expired:'Go back and use your invite link to send a new request.'};
+  $('#msg').textContent=joinLabel?'Tell the host your code: '+joinLabel:(details[status]||'');
   const back=document.createElement('button');back.className='btn b-ghost';back.textContent='Back to lobby';back.onclick=leaveRoom;$('#actions').replaceChildren(back);
+  if(guestPaused&&status!=='unsupported'){
+    const again=document.createElement('button');again.className='btn b-gold';again.textContent='Try again';again.onclick=retryGuest;$('#actions').prepend(again);
+  }
   $('#invBtn').disabled=true;$('#menuBtn').disabled=true;
 }
 function leaveRoom(){
@@ -839,12 +927,11 @@ function enter(asHost){
     const h=E.P(G,G.host)||E.addPlayer(G,'h-'+token(),me.name);
     me.pid=h.pid;Object.assign(h,{name:me.name,conn:true,cam:false,mic:false});G.host=me.pid;
     try{for(const [pid,key] of JSON.parse(sessionStorage.getItem('rr2:seats:'+code)||'[]'))if((E.P(G,pid)||G.ledger.some(e=>e.pid===pid))&&isToken(key))seatKeys.set(pid,key)}catch(e){}
-    sync();openPeer(PREFIX+code);
-    $('#invBtn').disabled=localPreview;
+    sync();hostStatus('hostStarting','Connecting your table to the join service.');openPeer(PREFIX+code);
   }else{
     reconnectKey=LS.get('rr-tabs:return:'+code,null);
     if(!isToken(reconnectKey)){try{reconnectKey=sessionStorage.getItem('rr2:key:'+code)}catch(e){}}
-    resetWaiting('nohost');openPeer();
+    startGuest();
   }
   updateAV();
 }
@@ -854,6 +941,10 @@ $('#nameIn').addEventListener('keydown',e=>{if(e.key==='Enter')(!$('#joinBtn').h
 addEventListener('pagehide',()=>{leaving=true;clearMedia();try{peer?.destroy()}catch(e){}});
 addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 addEventListener('hashchange',()=>{if($('#table').hidden)location.reload()});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||leaving||$('#table').hidden)return;
+  if(!isHost&&!joined&&!guestPaused&&!hostConn)connectHost();
+});
 
 
 })();
