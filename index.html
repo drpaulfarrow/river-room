@@ -108,7 +108,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .seat.off .plate b::after{content:" · away"}
 
 /* bets on the felt */
-.bet{position:absolute;transform:translate(-50%,-50%);display:flex;align-items:center;gap:4px;font:700 15px/1 var(--display);font-variant-numeric:tabular-nums;background:#0008;border-radius:999px;padding:3px 8px 3px 4px;white-space:nowrap;transition:left .3s,top .3s}
+.bet{position:absolute;z-index:5;transform:translate(-50%,-50%);display:flex;align-items:center;gap:4px;font:700 15px/1 var(--display);font-variant-numeric:tabular-nums;background:#0008;border-radius:999px;padding:3px 8px 3px 4px;white-space:nowrap;transition:left .3s,top .3s}
 .chipi{width:14px;height:14px;border-radius:50%;background:var(--gold);border:2px dashed #fff;box-shadow:0 1px 2px #0008;flex:none}
 .chipi.r{background:var(--red)}.chipi.b{background:var(--blue)}
 
@@ -138,6 +138,10 @@ dialog td,dialog th{padding:6px 4px;text-align:right;border-bottom:1px solid #22
 dialog th{font:600 11px var(--body);color:var(--dim);letter-spacing:.08em;text-transform:uppercase}
 dialog td:first-child,dialog th:first-child{text-align:left}
 .pos{color:#7be3a8}.neg{color:#ff8c90}
+.note{color:var(--dim);font-size:12px;margin-top:10px;text-align:center}
+.tab-note,.close-note{font-size:12px;color:var(--dim)}
+.close-note{flex-basis:100%;color:var(--gold);text-align:center}#actions:has(.close-note){flex-wrap:wrap}
+.confirm{font-size:14px;margin:14px 0 2px;color:var(--ink)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .grid2 label{font-size:12px;color:var(--dim);display:flex;flex-direction:column;gap:4px}
 .grid2 input,.grid2 select,#linkBox{background:#0c1118;border:1px solid var(--line);border-radius:9px;padding:9px 10px;width:100%;user-select:text;-webkit-user-select:text}
@@ -195,6 +199,7 @@ dialog td:first-child,dialog th:first-child{text-align:left}
 </main>
 
 <dialog id="menu"></dialog>
+<dialog id="summary"></dialog>
 <aside id="admitBar" aria-label="Join request" hidden><div><strong id="admitTxt" role="status"></strong><small>Ask your friend for their code before admitting.</small></div><div class="row"><button class="btn b-green" id="admitYes">Admit</button><button class="btn b-red" id="admitNo">Decline</button></div></aside>
 <div id="toast" role="status"></div>
 
@@ -227,9 +232,10 @@ function evaluate(cards){
 }
 function cmp(a,b){for(let i=0;i<Math.max(a.length,b.length);i++){const d=(a[i]||0)-(b[i]||0);if(d)return d}return 0}
 const handName=s=>s[0]===8&&s[1]===12?'Royal Flush':NAMES[s[0]];
-function create(cfg){return{cfg,players:[],host:null,dealer:null,sb:null,bb:null,phase:'lobby',board:[],deck:[],currentBet:0,minRaise:cfg.bb,turn:null,handNo:0,seq:0,msg:'Waiting for players',runout:false,auto:true}}
-function addPlayer(G,pid,name,bot){if(G.players.length>=8)return null;
+function create(cfg){return{cfg,ledger:[],closing:false,players:[],host:null,dealer:null,sb:null,bb:null,phase:'lobby',board:[],deck:[],currentBet:0,minRaise:cfg.bb,turn:null,handNo:0,seq:0,msg:'Waiting for players',runout:false,auto:true}}
+function addPlayer(G,pid,name,bot,prior){if(G.players.length>=8||(!prior&&G.players.length+G.ledger.length>=256))return null;
   const p={pid,name,stack:G.cfg.stack,buyin:G.cfg.stack,bot:!!bot,conn:true,peerId:null,cam:false,mic:false,cards:[],bet:0,total:0,folded:false,allIn:false,acted:false,inHand:false,show:false,last:'',win:0,hand:''};
+  if(prior){p.stack=prior.stack;p.buyin=prior.buyin;G.ledger=G.ledger.filter(e=>e.pid!==pid)}
   G.players.push(p);return p}
 const P=(G,pid)=>G.players.find(p=>p.pid===pid);
 const can=p=>p.inHand&&!p.folded&&!p.allIn;
@@ -237,10 +243,11 @@ const potOf=G=>G.players.reduce((s,p)=>s+p.total,0);
 function nextFrom(G,pid,pred){const n=G.players.length,i=G.players.findIndex(p=>p.pid===pid);for(let k=1;k<=n;k++){const p=G.players[(i+k)%n];if(pred(p))return p}return null}
 function pay(p,a){a=Math.min(a,p.stack);p.stack-=a;p.bet+=a;p.total+=a;if(p.stack===0)p.allIn=true}
 function startHand(G){
-  G.players=G.players.filter(p=>!p.leaving);
+  if(G.closing)return false;
+  sweep(G);
   for(const p of G.players)Object.assign(p,{cards:[],bet:0,total:0,folded:false,allIn:false,acted:false,inHand:false,show:false,last:'',win:0,hand:'',score:null});
   G.board=[];G.runout=false;G.turn=null;G.seq++;G.currentBet=0;
-  const el=G.players.filter(p=>p.stack>0&&(p.conn||p.bot));
+  const el=G.players.filter(p=>p.stack>0&&(p.conn||p.bot)&&!p.sittingOut);
   if(el.length<2){G.phase='lobby';G.msg='Waiting for players';return false}
   el.forEach(p=>p.inHand=true);
   const d=nextFrom(G,G.dealer,p=>p.inHand);G.dealer=d.pid;
@@ -320,6 +327,12 @@ function forceFold(G,pid){const p=P(G,pid);if(!p||!p.inHand||p.folded||G.phase==
   if(p.allIn)return;
   p.folded=true;p.last='Fold';const alive=G.players.filter(q=>q.inHand&&!q.folded);if(alive.length===1)award(G,alive,false)}
 function rebuy(G,pid){const p=P(G,pid);if(!p||p.stack>0)return false;if(p.inHand&&!p.folded&&G.phase!=='showdown'&&G.phase!=='lobby')return false;p.stack=G.cfg.stack;p.buyin+=G.cfg.stack;return true}
+function cashEntry(p){return{pid:p.pid,name:p.name,buyin:p.buyin,stack:p.stack}}
+function sweep(G){const out=[];for(const p of G.players.slice())if(p.leaving&&(G.phase==='lobby'||G.phase==='showdown'||!p.inHand)){G.ledger.push(cashEntry(p));G.players=G.players.filter(x=>x!==p);out.push(p.pid)}return out}
+function requestLeave(G,pid){const p=P(G,pid);if(!p||p.leaving)return false;p.leaving=true;if(p.inHand&&!p.folded&&!p.allIn&&G.phase!=='showdown'&&G.phase!=='lobby')forceFold(G,pid);G.seq++;return true}
+function setSit(G,pid,out){const p=P(G,pid);if(!p||p.bot)return false;p.sittingOut=!!out;if(out&&p.inHand&&!p.folded&&!p.allIn&&G.phase!=='showdown'&&G.phase!=='lobby')forceFold(G,pid);G.seq++;return true}
+function closeTable(G){if(G.phase==='closed')return false;G.closing=true;G.msg='The host is closing the table';G.seq++;if(G.phase==='lobby'||G.phase==='showdown')finalize(G);return true}
+function finalize(G){if(G.phase==='closed')return;sweep(G);for(const p of G.players)G.ledger.push(cashEntry(p));G.phase='closed';G.turn=null;G.runout=false;G.msg='Table closed';G.seq++}
 function botMove(G,p){
   const toCall=G.currentBet-p.bet,pot=potOf(G),r=Math.random(),u=G.cfg.sb;let s;
   if(G.board.length){const sc=evaluate(p.cards.concat(G.board));s=sc[0]>=2?.9:sc[0]===1?(sc[1]>=8?.65:.45):.15}
@@ -332,12 +345,12 @@ function botMove(G,p){
 }
 function view(G,pid,left){
   const me=P(G,pid),others=G.players.filter(p=>p.pid!==pid&&can(p)).length;
-  return{you:pid,host:G.host,cfg:G.cfg,phase:G.phase,board:G.board,pot:potOf(G),currentBet:G.currentBet,minRaise:G.minRaise,turn:G.turn,dealer:G.dealer,handNo:G.handNo,seq:G.seq,msg:G.msg,runout:G.runout,auto:G.auto,left:left||0,canRaise:others>0,
+  return{you:pid,host:G.host,cfg:G.cfg,phase:G.phase,board:G.board,pot:potOf(G),currentBet:G.currentBet,minRaise:G.minRaise,turn:G.turn,dealer:G.dealer,handNo:G.handNo,seq:G.seq,msg:G.msg,runout:G.runout,auto:G.auto,left:left||0,canRaise:others>0,closing:G.closing,ledger:G.ledger.map(e=>({pid:e.pid,name:e.name,buyin:e.buyin,stack:e.stack})),
     myHand:me&&me.cards.length&&G.board.length>=3?handName(evaluate(me.cards.concat(G.board))):'',
-    players:G.players.map(p=>({pid:p.pid,name:p.name,stack:p.stack,buyin:p.buyin,bot:p.bot,conn:p.conn,peerId:p.peerId,cam:p.cam,mic:p.mic,bet:p.bet,folded:p.folded,allIn:p.allIn,inHand:p.inHand,last:p.last,win:p.win,hand:p.show?p.hand:'',
+    players:G.players.map(p=>({pid:p.pid,name:p.name,stack:p.stack,buyin:p.buyin,bot:p.bot,conn:p.conn,peerId:p.peerId,cam:p.cam,mic:p.mic,bet:p.bet,folded:p.folded,allIn:p.allIn,inHand:p.inHand,leaving:!!p.leaving,out:!!p.sittingOut,last:p.last,win:p.win,hand:p.show?p.hand:'',
       shown:p.show&&!p.folded,cards:p.pid===pid||(p.show&&!p.folded)?p.cards:(p.inHand&&!p.folded?['?','?']:[])}))};
 }
-return{create,addPlayer,startHand,act,tick,forceFold,rebuy,botMove,view,evaluate,cmp,handName,P,potOf};
+return{create,addPlayer,startHand,act,tick,forceFold,rebuy,botMove,view,setSit,evaluate,cmp,handName,P,potOf,sweep,requestLeave,closeTable,finalize};
 })();
 if(typeof module!=='undefined')module.exports=E;
 </script>
@@ -346,14 +359,14 @@ if(typeof module!=='undefined')module.exports=E;
 if(typeof document!=='undefined')(()=>{
 const $=s=>document.querySelector(s);
 const LS={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-const PREFIX='riverroom-v2-',SYM={s:'♠︎',h:'♥︎',d:'♦︎',c:'♣︎'};
+const PREFIX='riverroom-tabs-v1-',SYM={s:'♠︎',h:'♥︎',d:'♦︎',c:'♣︎'};
 
 const fmt=n=>Math.round(n).toLocaleString('en-GB');
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const me={pid:'waiting',name:LS.get('rr2:name','')};
 let code=/^#[a-f0-9]{32}$/.test(location.hash)?location.hash.slice(1):null;
 let peer=null,myPeerId=null,isHost=false,G=null,V=null,hostConn=null;
-let T=null,lastSeq=-1,dueAt=Infinity,raiseTo=0,actKey='',turnKey='',boardN=0,audio=null;
+let T=null,lastSeq=-1,turnStarted=0,dueAt=Infinity,raiseTo=0,actKey='',turnKey='',boardN=0,audio=null;
 
 /* ---------- optional media, one outgoing call per admitted peer ---------- */
 const av={audio:null,video:null}, acquiring=new Set();
@@ -362,7 +375,7 @@ let mediaRevision=0;
 function updateAV(){
   for(const [kind,id,label] of [['audio','micBtn','Microphone'],['video','camBtn','Camera']]){
     const b=$('#'+id),on=!!av[kind];
-    b.classList.toggle('off',!on);b.disabled=acquiring.has(kind)||(!isHost&&!joined)||localPreview;
+    b.classList.toggle('off',!on);b.disabled=acquiring.has(kind)||(!isHost&&!joined)||localPreview||V?.phase==='closed';
     b.setAttribute('aria-pressed',String(on));b.title=label+(on?' on (click to turn off)':' off (click to turn on)');
   }
 }
@@ -384,7 +397,7 @@ async function toggleMedia(kind){
     const track=tracks.find(t=>t.kind===kind);
     for(const t of tracks)if(t!==track)t.stop();
     if(!track)throw new Error('No matching track');
-    if(leaving||(!isHost&&(!joined||hostConn!==connection))){track.stop();return}
+    if(leaving||V?.phase==='closed'||(!isHost&&(!joined||hostConn!==connection))){track.stop();return}
     av[kind]=track;
     track.addEventListener('ended',()=>{if(av[kind]===track){av[kind]=null;mediaChanged()}},{once:true});
     mediaChanged();
@@ -398,7 +411,7 @@ function clearMedia(){
   outbound.clear();inbound.clear();streams.clear();updateAV();
 }
 function admittedPeers(){
-  return new Set(V&&(isHost||joined)?V.players.filter(p=>p.conn&&!p.bot&&p.peerId&&p.peerId!==myPeerId).map(p=>p.peerId):[]);
+  return new Set(V&&V.phase!=='closed'&&(isHost||joined)?V.players.filter(p=>p.conn&&!p.bot&&p.peerId&&p.peerId!==myPeerId).map(p=>p.peerId):[]);
 }
 function receiveCall(call){
   const id=call.peer;
@@ -443,7 +456,7 @@ const close=c=>{try{c?.close()}catch(e){}};
 const tell=(c,d)=>{try{if(c?.open)c.send(d)}catch(e){}};
 let joined=false, leaving=false, reconnectKey=null, joinLabel='', retry=0;
 const localPreview=location.protocol==='file:';
-function net(s){const el=$('#net');const m={ok:'',re:'Reconnecting',nohost:'Waiting for host',offline:'Offline practice',full:'Table is full',pending:'Waiting for host approval',declined:'The host declined this request',kicked:'You were removed from the table',bad:'Room link unavailable'}[s];el.hidden=!m;el.textContent=m||''}
+function net(s){const el=$('#net');const m={ok:'',re:'Reconnecting',nohost:'Waiting for host',offline:'Offline practice',full:'Table is full',pending:'Waiting for host approval',declined:'The host declined this request',kicked:'You were removed from the table',closed:'This table has closed',capacity:'This table reached its play-chip tab limit',occupied:'Your seat is open in another tab',bad:'Room link unavailable'}[s];el.hidden=!m;el.textContent=m||''}
 async function openPeer(id){
   if(localPreview){net('offline');return}
   if(!window.Peer){
@@ -483,6 +496,7 @@ function finish(r,status){
 }
 function admit(r,existing){
   if(!r.c.open||channels.get(r.c.peer)!==r)return;
+  if(!existing&&G.closing){finish(r,'closed');return}
   const p=existing||E.addPlayer(G,'p-'+token(),r.name);
   if(!p){finish(r,'full');return}
   r.status='admitted';r.pid=p.pid;r.seen=Date.now();conns.set(r.c.peer,r);
@@ -499,9 +513,18 @@ function accept(c){
       r.name=nameOf(d.name);r.label=token().slice(0,5).toUpperCase();
       if(isToken(d.key))for(const [pid,key] of seatKeys){
         const p=E.P(G,pid);
-        if(d.key===key&&p&&!p.bot&&pid!==G.host&&!p.conn&&!p.leaving){admit(r,p);return}
+        if(d.key!==key)continue;
+        if(p&&!p.bot&&pid!==G.host&&!p.conn){admit(r,p);return}
+        const archived=G.ledger.find(e=>e.pid===pid);
+        if(!G.closing&&!p&&archived){
+          const q=E.addPlayer(G,pid,archived.name,false,archived);
+          if(!q){finish(r,'full');return}admit(r,q);return;
+        }
+        if(p&&p.conn){finish(r,'occupied');return}
       }
+      if(G.closing){finish(r,'closed');return}
       if(G.players.length>=8){finish(r,'full');return}
+      if(G.players.length+G.ledger.length>=256){finish(r,'capacity');return}
       r.status='pending';r.expires=Date.now()+90000;
       tell(c,{t:'pending',label:r.label});showPending();return;
     }
@@ -510,6 +533,8 @@ function accept(c){
     if(d.t==='act'&&['fold','check','call','raise'].includes(d.type)&&(d.type!=='raise'||bounded(d.amt,1)))handle(r.pid,{t:'act',type:d.type,amt:d.amt});
     else if(d.t==='av'&&flags(d,'cam','mic'))handle(r.pid,{t:'av',cam:d.cam,mic:d.mic});
     else if(d.t==='rebuy')handle(r.pid,{t:'rebuy'});
+    else if(d.t==='leave')handle(r.pid,{t:'leave'});
+    else if(d.t==='sit'&&flags(d,'out'))handle(r.pid,{t:'sit',out:d.out});
   });
   c.on('close',()=>drop(r));c.on('error',()=>finish(r));
 }
@@ -518,7 +543,7 @@ function drop(r){
   channels.delete(r.c.peer);showPending();
   if(conns.get(r.c.peer)!==r)return;
   conns.delete(r.c.peer);
-  const p=E.P(G,r.pid);if(p)Object.assign(p,{conn:false,peerId:null,cam:false,mic:false});
+  const p=E.P(G,r.pid);if(p)Object.assign(p,{conn:false,peerId:null,cam:false,mic:false,offlineAt:Date.now()});
   if(!isHost||leaving)return;
   sync();
 }
@@ -526,12 +551,13 @@ function saveKeys(){try{sessionStorage.setItem('rr2:seats:'+code,JSON.stringify(
 function forget(pid){seatKeys.delete(pid);saveKeys();for(const r of conns.values())if(r.pid===pid)finish(r,'kicked')}
 function validView(v){
   if(!v||typeof v!=='object'||v.you!==me.pid||!peerId(v.host)||!Array.isArray(v.players)||v.players.length<1||v.players.length>8)return false;
-  if(!['lobby','preflop','flop','turn','river','showdown'].includes(v.phase)||!Array.isArray(v.board)||v.board.length>5||!v.board.every(card))return false;
+  if(!['lobby','preflop','flop','turn','river','showdown','closed'].includes(v.phase)||!Array.isArray(v.board)||v.board.length>5||!v.board.every(card))return false;
   if(!v.cfg||!bounded(v.cfg.sb,1)||!bounded(v.cfg.bb,1)||!bounded(v.cfg.stack,1)||![0,15,30,60].includes(v.cfg.timer))return false;
-  if(!['pot','currentBet','minRaise','seq','left'].every(k=>bounded(v[k],0,Number.MAX_SAFE_INTEGER))||!flags(v,'runout','auto','canRaise')||!text(v.msg,512)||!text(v.myHand,64))return false;
+  if(!['pot','currentBet','minRaise','seq','left'].every(k=>bounded(v[k],0,Number.MAX_SAFE_INTEGER))||!flags(v,'runout','auto','canRaise','closing')||!text(v.msg,512)||!text(v.myHand,64))return false;
+  if(!Array.isArray(v.ledger)||v.ledger.length>256||!v.ledger.every(e=>e&&peerId(e.pid)&&text(e.name,14)&&bounded(e.buyin,0,Number.MAX_SAFE_INTEGER)&&bounded(e.stack,0,Number.MAX_SAFE_INTEGER)))return false;
   const ids=new Set(),peers=new Set();
   for(const p of v.players){
-    if(!p||!peerId(p.pid)||ids.has(p.pid)||!text(p.name,14)||!flags(p,'bot','conn','cam','mic','folded','allIn','inHand','shown')||!text(p.last,12)||!['stack','buyin','bet','win'].every(k=>bounded(p[k],0,Number.MAX_SAFE_INTEGER)))return false;
+    if(!p||!peerId(p.pid)||ids.has(p.pid)||!text(p.name,14)||!flags(p,'bot','conn','cam','mic','folded','allIn','inHand','shown','leaving','out')||!text(p.last,12)||!['stack','buyin','bet','win'].every(k=>bounded(p[k],0,Number.MAX_SAFE_INTEGER)))return false;
     if(!Array.isArray(p.cards)||p.cards.length>2||!p.cards.every(c=>c==='?'||card(c)))return false;
     if(p.peerId!==null){if(!peerId(p.peerId)||peers.has(p.peerId)||!p.conn||p.bot)return false;peers.add(p.peerId)}
     ids.add(p.pid);
@@ -549,14 +575,16 @@ function connectHost(){
     if(d.t==='admitted'&&!joined&&typeof d.pid==='string'&&/^p-[a-f0-9]{32}$/.test(d.pid)&&isToken(d.key)){
       me.pid=d.pid;reconnectKey=d.key;seatConfirmed=true;
       try{sessionStorage.setItem('rr2:key:'+code,d.key)}catch(e){}
+      LS.set('rr-tabs:return:'+code,d.key);
       return;
     }
+    if(d.t==='left'&&seatConfirmed&&bounded(d.buyin,0,Number.MAX_SAFE_INTEGER)&&bounded(d.stack,0,Number.MAX_SAFE_INTEGER)){showLeft(d.buyin,d.stack);return}
     if(d.t==='state'&&seatConfirmed&&validView(d.v)){
       if(!joined)actKey='';joined=true;net('ok');V=d.v;$('#invBtn').disabled=false;$('#menuBtn').disabled=false;syncCalls();render(V);updateAV();return;
     }
-    if(d.t==='full'||d.t==='declined'||d.t==='kicked'){
+    if(['full','declined','kicked','closed','occupied','capacity'].includes(d.t)){
       leaving=true;joined=false;clearMedia();reconnectKey=null;
-      try{sessionStorage.removeItem('rr2:key:'+code)}catch(e){}
+      if(['declined','kicked','closed'].includes(d.t)){try{sessionStorage.removeItem('rr2:key:'+code)}catch(e){}LS.set('rr-tabs:return:'+code,null)}
       resetWaiting(d.t);hostConn=null;close(c);
     }
   });
@@ -576,28 +604,41 @@ function send(d){if(isHost)handle(me.pid,d);else if(joined)tell(hostConn,d)}
 
 /* ---------- host: apply messages, push views, run timers ---------- */
 function handle(pid,d){
-  if(!d||!G)return;const p=E.P(G,pid),host=pid===G.host,idle=G.phase==='lobby'||G.phase==='showdown';
+  if(!d||!G||G.phase==='closed')return;const p=E.P(G,pid),host=pid===G.host,idle=G.phase==='lobby'||G.phase==='showdown';
   if(d.t==='act')E.act(G,pid,d.type,d.amt);
   else if(d.t==='av'&&p){p.cam=!!d.cam;p.mic=!!d.mic}
   else if(d.t==='rebuy')E.rebuy(G,pid);
   else if(d.t==='deal'&&host&&idle)E.startHand(G);
   else if(d.t==='bot'&&host){const names=['Ace','Doyle','Vera','Lucky','Minnie','Tex','Duke'];const used=G.players.map(q=>q.name);E.addPlayer(G,'b-'+token(),names.find(n=>!used.includes(n))||'Bot',true)}
   else if(d.t==='cfg'&&host){const c=d.cfg||{};const sb=bounded(c.sb,1,25000000)?c.sb:G.cfg.sb;G.cfg={sb,bb:Math.max(sb,bounded(c.bb,1,100000000)?c.bb:sb*2),stack:Math.max(sb*4,bounded(c.stack,1,100000000)?c.stack:G.cfg.stack),timer:[0,15,30,60].includes(+c.timer)?+c.timer:30};G.auto=!!c.auto}
-  else if(d.t==='kick'&&host&&d.pid!==G.host){const q=E.P(G,d.pid);if(q){E.forceFold(G,q.pid);q.leaving=true;Object.assign(q,{conn:false,peerId:null,cam:false,mic:false});forget(q.pid);
-    if(G.phase==='lobby'||G.phase==='showdown'||!q.inHand)G.players=G.players.filter(x=>x!==q)}}
+  else if(d.t==='kick'&&host&&d.pid!==G.host){const q=E.P(G,d.pid);if(q){E.requestLeave(G,q.pid);Object.assign(q,{conn:false,peerId:null,cam:false,mic:false});forget(q.pid)}}
+  else if(d.t==='leave'&&p&&pid!==G.host)E.requestLeave(G,pid);
+  else if(d.t==='sit'&&p)E.setSit(G,pid,!!d.out);
+  else if(d.t==='close'&&host)E.closeTable(G);
   sync();
 }
 function sync(){
   if(!isHost)return;
+  for(const pid of E.sweep(G)){
+    const e=G.ledger.find(x=>x.pid===pid);
+    for(const r of conns.values())if(r.pid===pid){
+      tell(r.c,{t:'left',buyin:e.buyin,stack:e.stack});
+      conns.delete(r.c.peer);channels.delete(r.c.peer);
+      setTimeout(()=>close(r.c),600);
+    }
+  }
+  showPending();
+  if(G.closing&&(G.phase==='lobby'||G.phase==='showdown'))E.finalize(G);
   const now=Date.now(),tp=G.turn&&E.P(G,G.turn);
-  if(G.seq!==lastSeq){lastSeq=G.seq;dueAt=!tp?Infinity:tp.bot?now+900+Math.random()*900:G.cfg.timer?now+G.cfg.timer*1000:Infinity}
+  if(G.seq!==lastSeq){lastSeq=G.seq;turnStarted=now;dueAt=!tp?Infinity:tp.bot?now+900+Math.random()*900:G.cfg.timer?now+G.cfg.timer*1000:Infinity}
+  if(G.closing&&tp&&!isFinite(dueAt))dueAt=now+30000;
   const left=tp&&!tp.bot&&isFinite(dueAt)?Math.max(0,dueAt-now):0;
   for(const[,v]of conns){try{v.c.send({t:'state',v:E.view(G,v.pid,left)})}catch(e){}}
   V=E.view(G,me.pid,left);syncCalls();render(V);LS.set('rr2:game:'+code,G);
   clearTimeout(T);
   if(G.runout)T=setTimeout(()=>{E.tick(G);sync()},1400);
-  else if(G.phase==='showdown'&&G.auto)T=setTimeout(()=>{E.startHand(G);sync()},7000);
-  else if(tp){let due=dueAt;if(!tp.bot&&!tp.conn)due=Math.min(due,now+9000);
+  else if(G.phase==='showdown'&&G.auto&&!G.closing)T=setTimeout(()=>{E.startHand(G);sync()},7000);
+  else if(tp){let due=dueAt;if(!tp.bot&&!tp.conn)due=Math.min(due,Math.max(tp.offlineAt||0,turnStarted)+9000);
     if(isFinite(due))T=setTimeout(()=>{const p=E.P(G,G.turn);if(!p)return;
       if(p.bot){const m=E.botMove(G,p);if(!E.act(G,p.pid,m.type,m.amt))E.act(G,p.pid,'fold')}
       else E.act(G,p.pid,G.currentBet>p.bet?'fold':'check');sync()},Math.max(50,due-now))}
@@ -642,7 +683,7 @@ function render(v){
     s.el.classList.toggle('off',!p.conn&&!p.bot);
     s.el.classList.toggle('won',v.phase==='showdown'&&p.win>0);
     s.dbtn.hidden=v.dealer!==p.pid||v.phase==='lobby';
-    const tag=v.phase==='showdown'?(p.win>0?'+'+fmt(p.win):''):p.last;
+    const tag=v.phase==='showdown'?(p.win>0?'+'+fmt(p.win):''):p.leaving?'Leaving':p.out?'Sitting out':p.last;
     s.tag.hidden=!tag;s.tag.textContent=tag;s.tag.className='tag '+(tag==='All in'?'Allin':tag);
     s.hole.className='hole'+(p.shown&&!mine?' shown':'');
     s.hole.innerHTML=mine?'':p.cards.map(c=>cardHTML(c)).join('');
@@ -665,13 +706,20 @@ function render(v){
   $('#mycards').classList.toggle('dimmed',!!mep&&mep.cards.length>0&&!live);
   $('#myinfo').innerHTML=mep?'<b>'+esc(v.phase==='showdown'&&mep.win>0?'You win '+fmt(mep.win):live&&v.myHand?v.myHand:mep.folded&&!idle?'Folded':mep.name)+'</b><span class="num">'+fmt(mep.stack)+' chips</span>':'';
   renderActions(v,mep);
+  if(v.phase==='closed'){if(av.audio||av.video)clearMedia();try{sessionStorage.removeItem('rr2:key:'+code)}catch(e){}LS.set('rr-tabs:return:'+code,null);
+    if(!leaving)showSummary(v)}
   if($('#menu').open&&!$('#menu').contains(document.activeElement))renderMenu();
 }
 function bounds(v,mep){const max=mep.bet+mep.stack,min=Math.min(max,v.currentBet+v.minRaise);return{min,max,toCall:Math.min(mep.stack,v.currentBet-mep.bet)}}
 function renderActions(v,mep){
-  const key=[v.seq,v.turn,v.phase,v.players.length,mep&&mep.stack,v.auto].join('|');if(key===actKey)return;actKey=key;
+  const key=[v.seq,v.turn,v.phase,v.players.length,mep&&mep.stack,v.auto,v.closing,mep&&mep.leaving,mep&&mep.out].join('|');if(key===actKey)return;actKey=key;
   const A=$('#actions'),R=$('#raiseRow'),host=v.you===v.host,idle=v.phase==='lobby'||v.phase==='showdown';
   R.hidden=true;let h='';
+  if(v.phase==='closed'){A.innerHTML='';return}
+  if(mep&&mep.leaving){A.innerHTML='<p>'+(idle?'Saving your chip result':'Leaving at the end of this hand')+'</p>';return}
+  if(mep&&mep.out){const enough=v.players.filter(p=>p.stack>0&&(p.conn||p.bot)&&!p.out&&!p.leaving).length>=2;
+    A.innerHTML='<button class="btn b-gold" data-a="sit">Sit back in</button>'+(host&&idle?(v.players.length<8?'<button class="btn b-ghost" data-a="bot">Add bot</button>':'')+'<button class="btn b-green" data-a="deal"'+(enough?'':' disabled')+'>Deal</button>':'');return}
+  const closeNote=v.closing?'<p class="close-note">Table closes after this hand</p>':'';
   if(mep&&v.turn===v.you&&!v.runout){
     const{min,max,toCall}=bounds(v,mep),canRaise=v.canRaise&&max>v.currentBet;
     raiseTo=min;
@@ -679,20 +727,49 @@ function renderActions(v,mep){
     if(canRaise){h+='<button class="btn b-gold" data-a="raise">'+(v.currentBet?'Raise to':'Bet')+'<small id="raiseLbl">'+fmt(min)+'</small></button>';
       R.hidden=min>=max;const inp=$('#raiseIn');inp.min=min;inp.max=max;inp.step=v.cfg.sb;inp.value=min}
   }else if(mep&&mep.stack===0&&(idle||!mep.inHand))h='<button class="btn b-gold" data-a="rebuy">Rebuy<small>'+fmt(v.cfg.stack)+'</small></button>'+(host&&idle?'<button class="btn b-green" data-a="deal">Deal</button>':'');
-  else if(idle&&host){const ok=v.players.filter(p=>p.stack>0&&(p.conn||p.bot)).length>=2;
+  else if(idle&&host){const ok=v.players.filter(p=>p.stack>0&&(p.conn||p.bot)&&!p.out&&!p.leaving).length>=2;
     h=(v.players.length<8?'<button class="btn b-ghost" data-a="bot">Add bot</button>':'')+'<button class="btn b-green" data-a="deal"'+(ok?'':' disabled')+'>'+(v.phase==='lobby'?'Deal cards':'Deal now')+'</button>'}
   else if(idle)h='<p>'+(v.phase==='lobby'?'Waiting for the host to deal':'Next hand coming up')+'</p>';
   else{const tp=v.players.find(p=>p.pid===v.turn);h='<p>'+(v.runout?'All in. Running it out':tp?'Waiting for '+esc(tp.name):'')+'</p>'}
-  A.innerHTML=h;
+  A.innerHTML=h+closeNote;
+}
+let menuConfirm=null;
+function menuFoot(v,host){
+  const mep=v.players.find(p=>p.pid===v.you);
+  if(menuConfirm==='leave'&&mep)return '<p class="confirm">Leave with '+fmt(mep.stack)+' chips?'+(mep.inHand&&v.phase!=='lobby'&&v.phase!=='showdown'?' You fold unless already all in. Your chip result appears when the hand finishes.':'')+'</p><div class="row"><button class="btn b-red" data-m="leaveYes">Leave table</button><button class="btn b-ghost" data-m="cancel">Stay</button></div>';
+  if(menuConfirm==='close')return '<p class="confirm">Close the table for everyone and show the final chip summary?</p><div class="row"><button class="btn b-red" data-m="closeYes">Close table</button><button class="btn b-ghost" data-m="cancel">Keep playing</button></div>';
+  return '<div class="row"><button class="btn b-ghost" data-m="sit">'+(mep&&mep.out?'Sit back in':mep?.inHand&&!mep.folded&&!mep.allIn&&!['lobby','showdown'].includes(v.phase)?'Fold &amp; sit out':'Sit out')+'</button><button class="btn b-ghost" data-m="'+(host?'close':'leave')+'">'+(host?'Close table':'Leave table')+'</button><button class="btn b-ghost" data-m="dismiss">Dismiss</button></div>';
 }
 function renderMenu(){
   const v=V,host=v.you===v.host,link=location.href;
-  let rows=v.players.map(p=>{const net=p.stack+(p.inHand?0:0)-p.buyin;return'<tr><td>'+esc(p.name)+(p.pid===v.host?' (host)':'')+'</td><td>'+fmt(p.buyin)+'</td><td>'+fmt(p.stack)+'</td><td class="'+(net>=0?'pos':'neg')+'">'+(net>0?'+':'')+fmt(net)+'</td>'+(host?'<td>'+(p.pid===v.host?'':'<button class="x" data-kick="'+esc(p.pid)+'" aria-label="Remove '+esc(p.name)+'">Remove</button>')+'</td>':'')+'</tr>'}).join('');
+  let rows=v.players.map(p=>{const net=p.stack-p.buyin;return'<tr><td>'+esc(p.name)+(p.pid===v.host?' (host)':'')+(p.leaving?' ·leaving':'')+'</td><td>'+fmt(p.buyin)+'</td><td>'+fmt(p.stack)+'</td><td class="'+(net>=0?'pos':'neg')+'">'+(net>0?'+':'')+fmt(net)+'</td>'+(host?'<td>'+(p.pid===v.host?'':'<button class="x" data-kick="'+esc(p.pid)+'" aria-label="Remove '+esc(p.name)+'">Remove</button>')+'</td>':'')+'</tr>'}).join('');
   $('#menu').innerHTML='<h2>Table menu</h2>'+
     '<h3>Invite link</h3><input id="linkBox" readonly value="'+esc(link)+'"><div class="row"><button class="btn b-gold" data-m="copy">Copy link</button></div>'+
-    '<h3>Chip count</h3><table><tr><th>Player</th><th>Bought in</th><th>Stack</th><th>Net</th>'+(host?'<th></th>':'')+'</tr>'+rows+'</table>'+
+    '<h3>Play-chip tab</h3><p class="tab-note">Stack excludes chips in the current pot. Play chips have no cash value.</p><table><tr><th>Player</th><th>Chips in</th><th>Stack</th><th>Net</th>'+(host?'<th></th>':'')+'</tr>'+rows+
+    v.ledger.map(e=>'<tr><td>'+esc(e.name)+' · left</td><td>'+fmt(e.buyin)+'</td><td>'+fmt(e.stack)+'</td><td class="'+(e.stack-e.buyin>=0?'pos':'neg')+'">'+((e.stack-e.buyin)>0?'+':'')+fmt(e.stack-e.buyin)+'</td>'+(host?'<td></td>':'')+'</tr>').join('')+'</table>'+
     (host?'<h3>Table settings (from next hand)</h3><div class="grid2"><label>Small blind<input id="cSb" type="number" inputmode="numeric" min="1" value="'+v.cfg.sb+'"></label><label>Big blind<input id="cBb" type="number" inputmode="numeric" min="1" value="'+v.cfg.bb+'"></label><label>Buy-in stack<input id="cSt" type="number" inputmode="numeric" min="1" value="'+v.cfg.stack+'"></label><label>Turn timer<select id="cTi">'+[[0,'Off'],[15,'15 seconds'],[30,'30 seconds'],[60,'60 seconds']].map(o=>'<option value="'+o[0]+'"'+(o[0]===v.cfg.timer?' selected':'')+'>'+o[1]+'</option>').join('')+'</select></label><label>Deal next hand<select id="cAu"><option value="1"'+(v.auto?' selected':'')+'>Automatically</option><option value="0"'+(v.auto?'':' selected')+'>When I tap Deal</option></select></label></div><div class="row"><button class="btn b-green" data-m="save">Save settings</button></div>':'')+
-    '<div class="row"><button class="btn b-ghost" data-m="leave">Leave table</button><button class="btn b-ghost" data-m="close">Close</button></div>';
+    menuFoot(v,host);
+}
+const netFmt=n=>(n>0?'+':'')+fmt(n);
+function summaryHTML(title,rows){
+  const body=rows.map(e=>'<tr><td>'+esc(e.name)+(e.pid===V?.host?' (host)':'')+'</td><td>'+fmt(e.buyin)+'</td><td>'+fmt(e.stack)+'</td><td class="'+(e.stack-e.buyin>=0?'pos':'neg')+'">'+netFmt(e.stack-e.buyin)+'</td></tr>').join('');
+  const ti=rows.reduce((s,e)=>s+e.buyin,0),to=rows.reduce((s,e)=>s+e.stack,0);
+  return '<h2>'+title+'</h2><table><tr><th>Player</th><th>Chips in</th><th>Chips out</th><th>Net</th></tr>'+body+
+    '<tr><td><b>Total</b></td><td><b>'+fmt(ti)+'</b></td><td><b>'+fmt(to)+'</b></td><td class="'+(to-ti>=0?'pos':'neg')+'"><b>'+netFmt(to-ti)+'</b></td></tr></table>'+
+    '<p class="note">Play chips only. Nothing here is real money.</p>'+
+    '<div class="row"><button class="btn b-gold" data-s="lobby">Back to lobby</button></div>';
+}
+function showSummary(v){
+  const rows=v.ledger.slice().sort((a,b)=>(b.stack-b.buyin)-(a.stack-a.buyin));
+  $('#summary').innerHTML=summaryHTML('Table summary',rows);
+  const d=$('#summary');if(!d.open)d.showModal();
+}
+function showLeft(buyin,stack){
+  leaving=true;joined=false;clearMedia();const c=hostConn;hostConn=null;setTimeout(()=>close(c),300);
+  try{sessionStorage.removeItem('rr2:key:'+code)}catch(e){}
+  $('#summary').innerHTML=summaryHTML('You left the table',[{pid:me.pid,name:me.name,buyin,stack}]);
+  const d=$('#summary');if(!d.open)d.showModal();
+  if($('#menu').open)$('#menu').close();
 }
 function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove('on'),2200)}
 async function invite(){const url=location.href;
@@ -703,6 +780,7 @@ async function invite(){const url=location.href;
 $('#actions').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const a=b.dataset.a;
   if(a==='fold'||a==='check'||a==='call')send({t:'act',type:a});
   else if(a==='raise')send({t:'act',type:'raise',amt:raiseTo});
+  else if(a==='sit')send({t:'sit',out:false});
   else send({t:a});});
 function setRaise(x){const mep=V.players.find(p=>p.pid===V.you),{min,max}=bounds(V,mep);raiseTo=Math.max(min,Math.min(max,Math.round(x)));$('#raiseIn').value=raiseTo;const l=$('#raiseLbl');if(l)l.textContent=raiseTo>=max?'All in '+fmt(max):fmt(raiseTo)}
 $('#raiseIn').addEventListener('input',e=>{const mep=V.players.find(p=>p.pid===V.you),{max}=bounds(V,mep);const x=+e.target.value;setRaise(max-x<V.cfg.sb?max:x)});
@@ -713,14 +791,20 @@ $('#camBtn').onclick=()=>toggleMedia('video');
 $('#invBtn').onclick=invite;
 $('#admitYes').onclick=()=>decide(true);
 $('#admitNo').onclick=()=>decide(false);
-$('#menuBtn').onclick=()=>{renderMenu();$('#menu').showModal()};
+$('#menuBtn').onclick=()=>{menuConfirm=null;renderMenu();$('#menu').showModal()};
 $('#menu').addEventListener('click',e=>{const t=e.target;if(t===$('#menu'))return $('#menu').close();
   if(t.dataset.kick){send({t:'kick',pid:t.dataset.kick});return}
   const m=t.dataset.m;if(!m)return;
-  if(m==='close')$('#menu').close();
+  if(m==='dismiss'||m==='cancel'){menuConfirm=null;if(m==='dismiss')$('#menu').close();else renderMenu();return}
+  if(m==='leave'||m==='close'){menuConfirm=m;renderMenu();return}
+  if(m==='sit'){const mep2=V.players.find(p=>p.pid===V.you);menuConfirm=null;$('#menu').close();send({t:'sit',out:!(mep2&&mep2.out)});toast(mep2&&mep2.out?'Back in next hand':'Sitting out; your chips stay');return}
+  if(m==='leaveYes'){menuConfirm=null;$('#menu').close();send({t:'leave'});toast('Leaving table');return}
+  if(m==='closeYes'){menuConfirm=null;$('#menu').close();send({t:'close'});toast('Closing table');return}
   else if(m==='copy'){navigator.clipboard.writeText(location.href).then(()=>toast('Invite link copied'),()=>$('#linkBox').select())}
   else if(m==='save'){send({t:'cfg',cfg:{sb:+$('#cSb').value,bb:+$('#cBb').value,stack:+$('#cSt').value,timer:+$('#cTi').value,auto:$('#cAu').value==='1'}});toast('Settings saved');$('#menu').close()}
   else if(m==='leave')leaveRoom();});
+$('#summary').addEventListener('click',e=>{if(e.target.dataset&&e.target.dataset.s==='lobby')leaveRoom()});
+$('#summary').addEventListener('cancel',e=>e.preventDefault());
 addEventListener('resize',()=>{if(V)render(V)});
 
 const waitingPlayer=()=>({pid:me.pid,name:me.name,stack:0,buyin:0,conn:true,cam:false,mic:false,bet:0,cards:[],last:'',win:0});
@@ -737,26 +821,29 @@ function resetWaiting(status){
 function leaveRoom(){
   leaving=true;joined=false;clearInterval(heartbeat);clearTimeout(T);clearMedia();
   try{peer?.destroy();sessionStorage.removeItem('rr2:key:'+code);if(isHost)LS.set('rr2:host:'+code,0)}catch(e){}
-  location.replace(location.href.split('#')[0]);
+  history.replaceState(null,'',location.href.split('#')[0]);
+  location.reload();
 }
 const wasHost=code&&LS.get('rr2:host:'+code,0);
 $('#nameIn').value=me.name;
 $('#lobNote').textContent=localPreview?"Local preview. Play a practice hand against bots. Joining friends needs the same HTTPS link on each device.":"Play chips only. Share your invite link privately. The host approves each new player. Camera and mic start off.";
-if(code&&!localPreview){$('#joinBtn').hidden=false;$('#joinBtn').textContent=wasHost?'Reopen table':'Request to join';$('#createBtn').className='btn b-ghost';$('#createBtn').textContent='Start a new table'}
+if(code&&!localPreview){$('#joinBtn').hidden=false;$('#joinBtn').textContent=wasHost?'Reopen table':isToken(LS.get('rr-tabs:return:'+code,null))?'Return to table':'Request to join';$('#createBtn').className='btn b-ghost';$('#createBtn').textContent='Start a new table'}
 function enter(asHost){
   me.name=nameOf($('#nameIn').value);LS.set('rr2:name',me.name);
   $('#lobby').hidden=true;$('#table').hidden=false;
   if(asHost){
     isHost=true;LS.set('rr2:host:'+code,1);
     G=LS.get('rr2:game:'+code,null)||E.create({sb:10,bb:20,stack:2000,timer:30});
+    G.ledger=Array.isArray(G.ledger)?G.ledger:[];G.closing=!!G.closing;
     G.players.forEach(p=>{if(!p.bot)Object.assign(p,{conn:false,peerId:null,cam:false,mic:false})});
     const h=E.P(G,G.host)||E.addPlayer(G,'h-'+token(),me.name);
     me.pid=h.pid;Object.assign(h,{name:me.name,conn:true,cam:false,mic:false});G.host=me.pid;
-    try{for(const [pid,key] of JSON.parse(sessionStorage.getItem('rr2:seats:'+code)||'[]'))if(E.P(G,pid)&&isToken(key))seatKeys.set(pid,key)}catch(e){}
+    try{for(const [pid,key] of JSON.parse(sessionStorage.getItem('rr2:seats:'+code)||'[]'))if((E.P(G,pid)||G.ledger.some(e=>e.pid===pid))&&isToken(key))seatKeys.set(pid,key)}catch(e){}
     sync();openPeer(PREFIX+code);
     $('#invBtn').disabled=localPreview;
   }else{
-    try{reconnectKey=sessionStorage.getItem('rr2:key:'+code)}catch(e){}
+    reconnectKey=LS.get('rr-tabs:return:'+code,null);
+    if(!isToken(reconnectKey)){try{reconnectKey=sessionStorage.getItem('rr2:key:'+code)}catch(e){}}
     resetWaiting('nohost');openPeer();
   }
   updateAV();
@@ -766,6 +853,7 @@ $('#createBtn').onclick=()=>{code=token();history.replaceState(null,'','#'+code)
 $('#nameIn').addEventListener('keydown',e=>{if(e.key==='Enter')(!$('#joinBtn').hidden?$('#joinBtn'):$('#createBtn')).click()});
 addEventListener('pagehide',()=>{leaving=true;clearMedia();try{peer?.destroy()}catch(e){}});
 addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+addEventListener('hashchange',()=>{if($('#table').hidden)location.reload()});
 
 
 })();
