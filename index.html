@@ -372,10 +372,42 @@ let code=/^#[a-f0-9]{32}$/.test(location.hash)?location.hash.slice(1):null;
 let peer=null,myPeerId=null,isHost=false,G=null,V=null,hostConn=null;
 let T=null,lastSeq=-1,turnStarted=0,dueAt=Infinity,raiseTo=0,actKey='',turnKey='',boardN=0,audio=null;
 
-/* ---------- optional media, one outgoing call per admitted peer ---------- */
+/* ---------- relay (TURN) servers ----------
+   PeerJS already ships a STUN server and its own community TURN relay (port 3478 only).
+   For friends on strict office or mobile networks, paste extra relay entries here, for example the
+   "ICE Servers Array" from a TURN provider's dashboard. Entries look like
+   {urls:'turns:example.com:443?transport=tcp',username:'...',credential:'...'}.
+   Anything in this file is public, so use credentials meant for browsers. */
+const ICE_SERVERS=[];
+const ICE_DEFAULT=[{urls:'stun:stun.l.google.com:19302'},{urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'}];
+const peerOptions=()=>ICE_SERVERS.length?{config:{iceServers:[...ICE_DEFAULT,...ICE_SERVERS],sdpSemantics:'unified-plan'}}:{};
+
+/* ---------- optional media: one two-way call per pair of players ----------
+   The player with the smaller peer id dials. A call starts once either side has mic or camera on.
+   Both sides send an idle audio and video track from the start and swap the real mic or camera in
+   and out with replaceTrack, so muting or toggling the camera never redials anyone. */
 const av={audio:null,video:null}, acquiring=new Set();
-const outbound=new Map(), inbound=new Map(), streams=new Map();
-let mediaRevision=0;
+const calls=new Map(), streams=new Map(), redial=new Map();
+const idle={audio:null,video:null};
+function idleTrack(kind){
+  if(idle[kind]&&idle[kind].readyState==='live')return idle[kind];
+  try{
+    if(kind==='audio'){audio=audio||new (window.AudioContext||window.webkitAudioContext)();idle.audio=audio.createMediaStreamDestination().stream.getAudioTracks()[0]}
+    else{const c=document.createElement('canvas');c.width=c.height=16;c.getContext('2d').fillRect(0,0,16,16);idle.video=c.captureStream(1).getVideoTracks()[0]}
+  }catch(e){idle[kind]=null}
+  return idle[kind];
+}
+const wanted=kind=>av[kind]||idleTrack(kind);
+function localStream(){return new MediaStream(['audio','video'].map(wanted).filter(Boolean))}
+function applyTracks(entry){
+  const pc=entry.call.peerConnection;if(!pc)return;
+  for(const sender of pc.getSenders()){
+    const kind=entry.kinds.get(sender)||sender.track?.kind;if(!kind)continue;
+    entry.kinds.set(sender,kind);
+    const track=wanted(kind);
+    if(track&&sender.track!==track)sender.replaceTrack(track).catch(()=>{});
+  }
+}
 function updateAV(){
   for(const [kind,id,label] of [['audio','micBtn','Microphone'],['video','camBtn','Camera']]){
     const b=$('#'+id),on=!!av[kind];
@@ -384,16 +416,15 @@ function updateAV(){
   }
 }
 function mediaChanged(){
-  mediaRevision++;
-  for(const entry of outbound.values())close(entry.call);
-  outbound.clear();updateAV();
+  for(const entry of calls.values())applyTracks(entry);
+  updateAV();
   if(V)render(V);
   send({t:'av',cam:!!av.video,mic:!!av.audio});
   syncCalls();
 }
 async function toggleMedia(kind){
   if(localPreview||(!isHost&&!joined)||acquiring.has(kind))return;
-  if(av[kind]){av[kind].stop();av[kind]=null;mediaChanged();return}
+  if(av[kind]){const old=av[kind];av[kind]=null;mediaChanged();old.stop();return}
   const connection=hostConn;
   acquiring.add(kind);updateAV();
   try{
@@ -408,39 +439,43 @@ async function toggleMedia(kind){
   }catch(e){toast(kind==='video'?'Camera unavailable. You can still play.':'Microphone unavailable. You can still play.')}
   finally{acquiring.delete(kind);updateAV()}
 }
+function endCall(id,entry){
+  if(calls.get(id)!==entry)return;
+  calls.delete(id);streams.delete(id);redial.set(id,Date.now()+4000);close(entry.call);if(V)render(V);
+}
 function clearMedia(){
   for(const kind of ['audio','video']){if(av[kind])av[kind].stop();av[kind]=null}
-  for(const entry of outbound.values())close(entry.call);
-  for(const call of inbound.values())close(call);
-  outbound.clear();inbound.clear();streams.clear();updateAV();
+  for(const entry of [...calls.values()])close(entry.call);
+  calls.clear();streams.clear();redial.clear();updateAV();
 }
 function admittedPeers(){
   return new Set(V&&V.phase!=='closed'&&(isHost||joined)?V.players.filter(p=>p.conn&&!p.bot&&p.peerId&&p.peerId!==myPeerId).map(p=>p.peerId):[]);
 }
-function receiveCall(call){
-  const id=call.peer;
-  if(!admittedPeers().has(id)||inbound.has(id)){close(call);return}
-  inbound.set(id,call);
-  const end=()=>{if(inbound.get(id)===call){inbound.delete(id);streams.delete(id);if(V)render(V)}};
+function track(id,call){
+  const entry={call,kinds:new WeakMap()};calls.set(id,entry);
+  const end=()=>endCall(id,entry);
   call.on('close',end);call.on('error',end);
-  call.on('stream',s=>{if(inbound.get(id)===call&&admittedPeers().has(id)){streams.set(id,s);if(V)render(V)}});
-  try{call.answer()}catch(e){close(call);end()}
+  call.on('stream',s=>{if(calls.get(id)===entry&&admittedPeers().has(id)){streams.set(id,s);applyTracks(entry);if(V)render(V)}});
+  setTimeout(()=>{if(calls.get(id)===entry&&!call.open)end()},RTC_WAIT);
+  return entry;
+}
+function receiveCall(call){
+  const id=call.peer,old=calls.get(id);
+  /* Only the smaller peer id dials, so a call from the larger side is never expected. */
+  if(!admittedPeers().has(id)||!myPeerId||!(id<myPeerId)){close(call);return}
+  if(old){calls.delete(id);streams.delete(id);close(old.call)}
+  const entry=track(id,call);
+  try{call.answer(localStream())}catch(e){endCall(id,entry)}
 }
 function syncCalls(){
   const allowed=admittedPeers();
-  for(const [id,call] of inbound)if(!allowed.has(id)){inbound.delete(id);streams.delete(id);close(call)}
-  for(const [id,entry] of outbound)if(!allowed.has(id)){outbound.delete(id);close(entry.call)}
-  if(!peer||peer.destroyed||peer.disconnected||!myPeerId||(!av.audio&&!av.video))return;
-  for(const id of allowed)if(!outbound.has(id)){
-    const revision=mediaRevision;
-    try{
-      const call=peer.call(id,new MediaStream([av.audio,av.video].filter(Boolean)));
-      if(!call)continue;
-      outbound.set(id,{call,revision});
-      const end=()=>{if(outbound.get(id)?.call===call)outbound.delete(id)};
-      call.on('close',end);call.on('error',end);
-      setTimeout(()=>{if(outbound.get(id)?.call===call&&!call.open){outbound.delete(id);close(call)}},6500);
-    }catch(e){}
+  for(const [id,entry] of [...calls])if(!allowed.has(id)){calls.delete(id);streams.delete(id);redial.delete(id);close(entry.call)}
+  if(!peer||peer.destroyed||peer.disconnected||!myPeerId||!V)return;
+  const mine=!!(av.audio||av.video),now=Date.now();
+  for(const p of V.players){
+    const id=p.peerId;
+    if(!allowed.has(id)||calls.has(id)||!(myPeerId<id)||!(mine||p.cam||p.mic)||now<(redial.get(id)||0))continue;
+    try{const call=peer.call(id,localStream());if(call)track(id,call)}catch(e){}
   }
 }
 
@@ -499,7 +534,7 @@ async function openPeer(id){
     if(!ok||!window.Peer){startingPeer=false;lostStartup(null);return}
   }
   startingPeer=false;if(leaving)return;
-  let p;try{p=id?new Peer(id):new Peer();peer=p}catch(e){lostStartup(null);return}
+  let p;try{p=id?new Peer(id,peerOptions()):new Peer(peerOptions());peer=p}catch(e){lostStartup(null);return}
   let registered=false,permanent=false;
   const startupTimeout=()=>{if(peer===p&&!p.open)lostStartup(p)};
   signalTimer=setTimeout(startupTimeout,SIGNAL_WAIT);
